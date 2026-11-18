@@ -275,3 +275,225 @@ DESC PIPE json_snowpipe;
 
 
 SELECT * FROM bronze_json;
+
+
+---------parqute
+
+
+CREATE OR REPLACE FILE FORMAT ff_parquet
+TYPE = PARQUET;
+
+
+CREATE OR REPLACE STAGE stg_parquet
+URL = 's3://bronze-4/parquet'
+credentials = (
+    AWS_KEY_ID = 
+    AWS_SECRET_KEY = 
+)
+FILE_FORMAT = ff_parquet;
+
+DESC STAGE stg_parquet;
+
+LIST @stg_parquet;
+
+
+SELECT *
+FROM TABLE(
+    INFER_SCHEMA(
+        LOCATION => '@stg_parquet',
+        FILE_FORMAT => 'ff_parquet'
+    )
+);
+
+
+
+
+CREATE OR REPLACE TABLE bronze_parquet
+USING TEMPLATE (
+    SELECT ARRAY_AGG(
+        OBJECT_CONSTRUCT(*)
+    )
+    FROM TABLE(
+        INFER_SCHEMA(
+            LOCATION => '@stg_parquet',
+            FILE_FORMAT => 'ff_parquet'
+        )
+    )
+);
+
+
+COPY INTO bronze_parquet
+FROM @stg_parquet
+FILE_FORMAT = (FORMAT_NAME = 'ff_parquet')
+MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE;
+
+
+
+SELECT * FROM bronze_parquet;
+
+
+CREATE OR REPLACE TABLE silver_parquet (
+    snapshot_date VARCHAR(50),
+    store_id VARCHAR(50),
+    warehouse_id VARCHAR(50),
+    product_sku VARCHAR(100),
+    category VARCHAR(100),
+    quantity_on_hand NUMBER(38,0),
+    reorder_level NUMBER(38,0),
+    max_stock_level NUMBER(38,0),
+    last_received_date VARCHAR(50)
+);
+
+
+
+
+CREATE OR REPLACE STREAM bronze_stream_parquet
+ON TABLE bronze_parquet
+SHOW_INITIAL_ROWS = TRUE;
+
+
+SELECT * FROM bronze_stream_parquet;
+
+
+
+MERGE INTO silver_parquet AS sp
+USING bronze_stream_parquet AS bp
+
+ON sp.store_id = bp."store_id"
+AND sp.warehouse_id = bp."warehouse_id"
+AND sp.product_sku = bp."product_sku"
+
+WHEN MATCHED
+AND bp.METADATA$ACTION = 'DELETE'
+AND bp.METADATA$ISUPDATE = FALSE
+THEN DELETE
+
+WHEN MATCHED
+AND bp.METADATA$ACTION = 'INSERT'
+THEN UPDATE SET
+    sp.snapshot_date = bp."snapshot_date",
+    sp.category = bp."category",
+    sp.quantity_on_hand = bp."quantity_on_hand",
+    sp.reorder_level = bp."reorder_level",
+    sp.max_stock_level = bp."max_stock_level",
+    sp.last_received_date = bp."last_received_date"
+
+WHEN NOT MATCHED
+AND bp.METADATA$ACTION = 'INSERT'
+THEN INSERT (
+    snapshot_date,
+    store_id,
+    warehouse_id,
+    product_sku,
+    category,
+    quantity_on_hand,
+    reorder_level,
+    max_stock_level,
+    last_received_date
+)
+VALUES (
+    bp."snapshot_date",
+    bp."store_id",
+    bp."warehouse_id",
+    bp."product_sku",
+    bp."category",
+    bp."quantity_on_hand",
+    bp."reorder_level",
+    bp."max_stock_level",
+    bp."last_received_date"
+);
+
+SELECT * FROM silver_parquet;
+
+
+SELECT COUNT(*) FROM silver_parquet;
+
+
+INSERT INTO bronze_parquet (
+    "snapshot_date",
+    "store_id",
+    "warehouse_id",
+    "product_sku",
+    "category",
+    "quantity_on_hand",
+    "reorder_level",
+    "max_stock_level",
+    "last_received_date"
+)
+VALUES (
+    '2099-01-01',
+    'TEST_STORE',
+    'TEST_WH',
+    'TEST_SKU',
+    'Electronics',
+    100,
+    20,
+    200,
+    '2098-12-25'
+);
+
+
+SELECT *
+FROM bronze_parquet
+WHERE "store_id" = 'TEST_STORE';
+
+
+SELECT *
+FROM bronze_stream_parquet;
+
+
+SELECT *
+FROM silver_parquet
+WHERE store_id = 'TEST_STORE';
+
+
+UPDATE bronze_parquet
+SET "quantity_on_hand" = 150
+WHERE "store_id" = 'TEST_STORE'
+AND "product_sku" = 'TEST_SKU';
+
+
+SELECT *
+FROM bronze_parquet
+WHERE "store_id" = 'TEST_STORE';
+
+
+SELECT *
+FROM silver_parquet
+WHERE store_id = 'TEST_STORE';
+
+
+DELETE FROM bronze_parquet
+WHERE "store_id" = 'TEST_STORE'
+AND "product_sku" = 'TEST_SKU';
+
+
+SELECT *
+FROM silver_parquet
+WHERE store_id = 'TEST_STORE';
+
+
+CREATE OR REPLACE PIPE parquet_snowpipe
+AUTO_INGEST = TRUE
+AS
+COPY INTO bronze_parquet
+FROM @stg_parquet
+FILE_FORMAT = (FORMAT_NAME = 'ff_parquet')
+MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE;
+
+
+
+DESC PIPE parquet_snowpipe;
+
+
+
+
+
+
+
+
+
+
+
+
+
