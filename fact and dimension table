@@ -1,0 +1,247 @@
+
+create or replace database bronzedb;
+use database bronzedb;
+create or replace schema bronze_sch;
+use schema bronze_sch;
+
+--------------------------------------
+
+create or replace table dim_store
+(
+    store_id varchar(50) primary key,
+    store_name varchar(50),
+    store_city varchar(50),
+    store_region varchar(50)
+);
+
+insert into dim_store
+(
+    store_id,
+    store_name,
+    store_city,
+    store_region
+) select store_id, store_name, store_city, store_region from silver_csv;
+
+select * from dim_store;
+
+
+create or replace table dim_product
+(
+    product_SKU varchar(50) primary key,
+    product_name varchar(50),
+    product_category varchar(50),
+    product_subcategory varchar(50)
+);
+
+
+
+insert into dim_product
+select product_sku, product_name, category, subcategory from bronzedb.bronze_sch.silver_csv;
+
+select * from dim_product;
+
+
+create or replace table dim_transaction_date
+(
+    full_date DATE,
+    year INT,
+    month INT,
+    month_name VARCHAR(20),
+    quarter INT,
+    day INT,
+    is_weekend BOOLEAN
+);
+
+SELECT
+    MIN(transaction_date),
+    MAX(transaction_date)
+FROM silver_csv;
+
+INSERT INTO dim_transaction_date (
+    full_date,
+    year,
+    month,
+    month_name,
+    quarter,
+    day,
+    is_weekend
+)
+select transaction_date, 
+        year(transaction_date),
+        month(transaction_date),
+        monthname(transaction_date),
+        quarter(transaction_date),
+        day(transaction_date),
+    CASE
+        WHEN DAYOFWEEKISO(transaction_date) IN (6, 7) THEN 1
+        ELSE 0
+    END AS is_weekend
+from silver_csv;
+
+select * from dim_transaction_date;
+
+select * from silver_csv;
+
+create or replace table dim_supplier (
+    supplier_id   varchar(50) primary key,
+    supplier_name varchar(100),
+    supplier_city varchar(100)
+);
+
+insert into dim_supplier
+select supplier_id, max(supplier_name), max(supplier_city)
+from bronzedb.bronze_sch.silver_orders_parquet
+group by supplier_id; 
+
+
+select * from dim_supplier ;
+
+
+
+
+
+select raw from bronzedb.bronze_sch.bronze_json limit 3;
+
+
+-----------------------------------------------------------------
+
+-- Fact Tables
+create or replace table fct_daily_sales
+(
+    report_date DATE,
+    store_id VARCHAR(50),
+    category VARCHAR(50),
+    store_name VARCHAR(50),
+    total_revenue FLOAT,
+    total_units INT,
+    total_txns INT,
+    avg_basket FLOAT,
+    unique_customers INT
+);
+
+insert into fct_daily_sales
+select 
+    transaction_date AS report_date,
+    store_id,
+    category,
+    store_name,
+    SUM(total_amount) AS total_revenue,
+    SUM(quantity) AS total_units,
+    COUNT(DISTINCT transaction_id) AS total_txns,
+    SUM(total_amount) / NULLIF(COUNT(DISTINCT transaction_id), 0) AS avg_basket,
+    COUNT(DISTINCT customer_id) AS unique_customers
+from silver_csv
+group by
+    transaction_date,
+    store_id,
+    category,
+    store_name;
+
+select * from fct_daily_sales;
+
+create or replace table fct_gross_margin
+(
+    store_id VARCHAR(50),
+    category VARCHAR(50),
+    store_name VARCHAR(50),
+    total_revenue FLOAT,
+    total_cost FLOAT,
+    gross_profit FLOAT,
+    gross_margin_pct FLOAT,
+    total_units_sold INT,
+    total_orders INT
+);
+
+
+insert into fct_gross_margin
+select 
+    store_id,
+    category,
+    store_name,
+
+    SUM(total_amount) AS total_revenue,
+
+    SUM(quantity * unit_price) AS total_cost,
+
+    SUM(total_amount) - SUM(quantity * unit_price)
+        AS gross_profit,
+
+    (
+        (SUM(total_amount) - SUM(quantity * unit_price))
+        / NULLIF(SUM(total_amount), 0)
+    ) * 100 AS gross_margin_pct,
+
+    SUM(quantity) AS total_units_sold,
+
+    COUNT(DISTINCT transaction_id) AS total_orders
+
+FROM silver_csv
+GROUP BY
+    store_id,
+    category,
+    store_name;
+
+select * from fct_gross_margin;
+
+
+CREATE OR REPLACE TABLE fct_category_sales
+(
+    report_date DATE,
+    store_id VARCHAR(50),
+    category VARCHAR(50),
+    total_revenue FLOAT,
+    total_units INT,
+    total_transactions INT,
+    unique_customers INT,
+    avg_unit_price FLOAT
+);
+
+insert into fct_category_sales
+select
+    transaction_date,
+    store_id,
+    category,
+    SUM(total_amount),
+    SUM(quantity),
+    COUNT(DISTINCT transaction_id),
+    COUNT(DISTINCT customer_id),
+    AVG(unit_price)
+from silver_csv
+group by
+    transaction_date,
+    store_id,
+    category;
+
+select * from fct_category_sales;
+
+
+-------------------------------------------------------------------
+-- You have to find out the categoris with the most revenues , unit sold, number or transections and kis category ka Tina percentage total sales me 
+
+
+select CATEGORY, 
+       sum(total_revenue) as total_rev,
+       sum(total_units) as total_unit,
+       sum(total_txns) as unit_transection,
+       ROUND(
+        SUM(TOTAL_REVENUE) * 100.0 /
+        SUM(TOTAL_REVENUE)
+    ) AS SALES_PERCENTAGE
+       from FCT_DAILY_SALES group by CATEGORY
+       ORDER BY TOTAL_REV DESC;
+
+-- You have to find out the revenue trending month over month - month by month - pichle moth se comparison me kitna prcentage km hua jyada hua jo bhi h 
+
+
+
+
+
+select * from FCT_DAILY_SALES limit 1;
+
+desc table FCT_DAILY_SALES;
+
+
+
+
+
+
