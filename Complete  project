@@ -1,0 +1,699 @@
+------------ SETUP ----------------------
+
+use warehouse compute_wh;
+
+create or replace database bronzedb;
+use database bronzedb;
+create or replace schema bronze_sch;
+use schema bronze_sch;
+
+
+----------------   FILE FORMATS -------------------
+
+create or replace file format ff_json
+    type = 'json'
+    strip_outer_array = true;
+
+create or replace file format ff_csv
+    type = 'csv'
+    skip_header = 1;
+
+create or replace file format ff_parquet
+    type = 'parquet';
+
+
+-------------- STAGES ------------------------
+
+create or replace stage stg_json
+    url = 's3://bronze-4/json/'
+    credentials = (
+        aws_key_id = 
+        aws_secret_key = 
+    )
+    file_format = (format_name = 'ff_json');
+
+create or replace stage stg_csv
+    url = 's3://bronze-4/csv/'
+    credentials = (
+        aws_key_id = 
+        aws_secret_key = 
+    file_format = (format_name = 'ff_csv');
+
+-- inventory parquet (parquet folder)
+create or replace stage stg_parquet
+    url = 's3://bronze-4/parquet'
+    credentials = (
+        aws_key_id = 
+        aws_secret_key = 
+    )
+    file_format = (format_name = 'ff_parquet');
+
+-- orders parquet (bucket ke root me: s3://bronze-4/erp_orders.parquet)
+create or replace stage stg_orders
+    url = 's3://bronze-4/'
+    credentials = (
+        aws_key_id = 
+        aws_secret_key = 
+    )
+    file_format = (format_name = 'ff_parquet');
+
+list @stg_json;
+list @stg_csv;
+list @stg_parquet;
+list @stg_orders/erp_orders.parquet;
+
+
+
+---------------- JSON ---------------------------
+
+-- BRONZE
+create or replace table bronze_json (raw variant);
+
+-- SNOWPIPE
+create or replace pipe json_snowpipe
+    auto_ingest = true
+as
+copy into bronze_json
+from @stg_json/iot_events_batch_01.json
+file_format = (format_name = 'ff_json');
+
+desc pipe json_snowpipe;
+
+-- first manual load
+copy into bronze_json
+from @stg_json/iot_events_batch_01.json
+file_format = (format_name = 'ff_json');
+
+select * from bronze_json;
+
+-- SILVER
+create or replace table silver_json (
+    alert_type    varchar(100),
+    severity      varchar(50),
+    triggered_at  timestamp_ntz,
+    device_id     varchar(100),
+    event_id      varchar(100),
+    event_type    varchar(100),
+    battery_pct   number(10,2),
+    firmware      varchar(100),
+    signal_rssi   number(10,2)
+);
+
+insert into silver_json
+select
+    initcap(trim(f.value:alert_type::varchar)),
+    lower(trim(f.value:severity::varchar)),
+    try_to_timestamp_ntz(f.value:triggered_at::varchar),
+    trim(raw:device_id::varchar),
+    upper(trim(raw:event_id::varchar)),
+    initcap(trim(raw:event_type::varchar)),
+    raw:metadata:battery_pct::number(10,2),
+    trim(raw:metadata:firmware::varchar),
+    raw:metadata:signal_rssi::number(10,2)
+from bronze_json,
+lateral flatten(input => raw:alerts) as f;
+
+select * from silver_json;
+
+-- STREAM (silver load ke BAAD, taaki sirf naya data pakde)
+create or replace stream bronze_stream_json
+    on table bronze_json;
+
+-- TASK
+create or replace task task_json_merge
+    warehouse = compute_wh
+    schedule = '1 minute'
+    when system$stream_has_data('BRONZEDB.BRONZE_SCH.BRONZE_STREAM_JSON')
+as
+merge into silver_json as sj
+using (
+    select
+        initcap(trim(f.value:alert_type::varchar))              as alert_type,
+        lower(trim(f.value:severity::varchar))                  as severity,
+        try_to_timestamp_ntz(f.value:triggered_at::varchar)     as triggered_at,
+        trim(raw:device_id::varchar)                            as device_id,
+        upper(trim(raw:event_id::varchar))                      as event_id,
+        initcap(trim(raw:event_type::varchar))                  as event_type,
+        raw:metadata:battery_pct::number(10,2)                  as battery_pct,
+        trim(raw:metadata:firmware::varchar)                    as firmware,
+        raw:metadata:signal_rssi::number(10,2)                  as signal_rssi,
+        metadata$action                                         as action,
+        metadata$isupdate                                       as isupdate
+    from bronze_stream_json,
+    lateral flatten(input => raw:alerts) as f
+    qualify row_number() over (
+        partition by device_id, event_id, alert_type, action, isupdate
+        order by triggered_at desc
+    ) = 1
+) as js
+on  sj.device_id  = js.device_id
+and sj.event_id   = js.event_id
+and sj.alert_type = js.alert_type
+
+when matched
+    and js.action = 'DELETE'
+    and js.isupdate = FALSE
+then delete
+
+when matched
+    and js.action = 'INSERT'
+    and js.isupdate = TRUE
+then update set
+    sj.event_type   = js.event_type,
+    sj.severity     = js.severity,
+    sj.triggered_at = js.triggered_at,
+    sj.battery_pct  = js.battery_pct,
+    sj.firmware     = js.firmware,
+    sj.signal_rssi  = js.signal_rssi
+
+when not matched
+    and js.action = 'INSERT'
+    and js.isupdate = FALSE
+then insert (
+    alert_type, severity, triggered_at, device_id, event_id,
+    event_type, battery_pct, firmware, signal_rssi
+)
+values (
+    js.alert_type, js.severity, js.triggered_at, js.device_id, js.event_id,
+    js.event_type, js.battery_pct, js.firmware, js.signal_rssi
+);
+
+alter task task_json_merge resume;
+desc task task_json_merge;
+
+
+----------------- PARQUET 1 : INVENTORY (erp_inventory.parquet) -------------------
+
+-- BRONZE
+create or replace table bronze_parquet (raw variant);
+
+-- SNOWPIPE
+create or replace pipe parquet_snowpipe
+    auto_ingest = true
+as
+copy into bronze_parquet
+from @stg_parquet
+pattern = '.*erp_inventory[.]parquet'
+file_format = (format_name = 'ff_parquet');
+
+desc pipe parquet_snowpipe;
+
+-- first manual load
+copy into bronze_parquet
+from @stg_parquet
+pattern = '.*erp_inventory[.]parquet'
+file_format = (format_name = 'ff_parquet');
+
+select * from bronze_parquet;      -- 160 rows
+
+-- SILVER
+create or replace table silver_parquet (
+    snapshot_date       varchar(50),
+    store_id            varchar(50),
+    warehouse_id        varchar(50),
+    product_sku         varchar(100),
+    category            varchar(100),
+    quantity_on_hand    number(38,0),
+    reorder_level       number(38,0),
+    max_stock_level     number(38,0),
+    last_received_date  varchar(50)
+);
+
+insert into silver_parquet
+select
+    raw:snapshot_date::varchar,
+    trim(raw:store_id::varchar),
+    trim(raw:warehouse_id::varchar),
+    upper(trim(raw:product_sku::varchar)),
+    initcap(trim(raw:category::varchar)),
+    raw:quantity_on_hand::number(38,0),
+    raw:reorder_level::number(38,0),
+    raw:max_stock_level::number(38,0),
+    raw:last_received_date::varchar
+from bronze_parquet;
+
+select * from silver_parquet;
+
+-- STREAM
+create or replace stream bronze_stream_parquet
+    on table bronze_parquet;
+
+-- TASK
+create or replace task task_parquet_merge
+    warehouse = compute_wh
+    schedule = '1 minute'
+    when system$stream_has_data('BRONZEDB.BRONZE_SCH.BRONZE_STREAM_PARQUET')
+as
+merge into silver_parquet as sp
+using (
+    select
+        raw:snapshot_date::varchar                   as snapshot_date,
+        trim(raw:store_id::varchar)                  as store_id,
+        trim(raw:warehouse_id::varchar)              as warehouse_id,
+        upper(trim(raw:product_sku::varchar))        as product_sku,
+        initcap(trim(raw:category::varchar))         as category,
+        raw:quantity_on_hand::number(38,0)           as quantity_on_hand,
+        raw:reorder_level::number(38,0)              as reorder_level,
+        raw:max_stock_level::number(38,0)            as max_stock_level,
+        raw:last_received_date::varchar              as last_received_date,
+        metadata$action                              as action,
+        metadata$isupdate                            as isupdate
+    from bronze_stream_parquet
+    qualify row_number() over (
+        partition by store_id, warehouse_id, product_sku, action, isupdate
+        order by snapshot_date desc
+    ) = 1
+) as ps
+on  sp.store_id     = ps.store_id
+and sp.warehouse_id = ps.warehouse_id
+and sp.product_sku  = ps.product_sku
+
+when matched
+    and ps.action = 'DELETE'
+    and ps.isupdate = FALSE
+then delete
+
+when matched
+    and ps.action = 'INSERT'
+    and ps.isupdate = TRUE
+then update set
+    sp.snapshot_date       = ps.snapshot_date,
+    sp.category            = ps.category,
+    sp.quantity_on_hand    = ps.quantity_on_hand,
+    sp.reorder_level       = ps.reorder_level,
+    sp.max_stock_level     = ps.max_stock_level,
+    sp.last_received_date  = ps.last_received_date
+
+when not matched
+    and ps.action = 'INSERT'
+    and ps.isupdate = FALSE
+then insert (
+    snapshot_date, store_id, warehouse_id, product_sku, category,
+    quantity_on_hand, reorder_level, max_stock_level, last_received_date
+)
+values (
+    ps.snapshot_date, ps.store_id, ps.warehouse_id, ps.product_sku, ps.category,
+    ps.quantity_on_hand, ps.reorder_level, ps.max_stock_level, ps.last_received_date
+);
+
+alter task task_parquet_merge resume;
+desc task task_parquet_merge;
+
+
+----------------- PARQUET 2 : ORDERS (erp_orders.parquet) -------------------
+
+-- BRONZE
+create or replace table bronze_orders_parquet (raw variant);
+
+-- SNOWPIPE
+create or replace pipe orders_snowpipe
+    auto_ingest = true
+as
+copy into bronze_orders_parquet
+from @stg_orders/erp_orders.parquet
+file_format = (format_name = 'ff_parquet');
+
+desc pipe orders_snowpipe;
+
+-- first manual load
+copy into bronze_orders_parquet
+from @stg_orders/erp_orders.parquet
+file_format = (format_name = 'ff_parquet');
+
+select * from bronze_orders_parquet;      -- 45000 rows
+
+-- SILVER
+create or replace table silver_orders_parquet (
+    order_id           varchar(50),
+    order_date         timestamp_ntz,
+    store_id           varchar(50),
+    store_city         varchar(100),
+    supplier_id        varchar(50),
+    supplier_name      varchar(100),
+    supplier_city      varchar(100),
+    product_sku        varchar(100),
+    category           varchar(100),
+    quantity_ordered   number(38,0),
+    quantity_received  number(38,0),
+    unit_cost          number(12,2),
+    total_cost         number(18,2),
+    order_status       varchar(50),
+    expected_delivery  date,
+    actual_delivery    date,
+    warehouse_id       varchar(50),
+    lead_time_days     number(38,0),
+    is_late            boolean
+);
+
+insert into silver_orders_parquet
+select
+    upper(trim(raw:order_id::varchar)),
+    try_to_timestamp_ntz(raw:order_date::varchar),
+    trim(raw:store_id::varchar),
+    initcap(trim(raw:store_city::varchar)),
+    upper(trim(raw:supplier_id::varchar)),
+    trim(raw:supplier_name::varchar),
+    initcap(trim(raw:supplier_city::varchar)),
+    upper(trim(raw:product_sku::varchar)),
+    initcap(trim(raw:category::varchar)),
+    raw:quantity_ordered::number(38,0),
+    raw:quantity_received::number(38,0),
+    raw:unit_cost::number(12,2),
+    raw:total_cost::number(18,2),
+    initcap(trim(raw:order_status::varchar)),
+    try_to_date(raw:expected_delivery::varchar),
+    try_to_date(raw:actual_delivery::varchar),
+    trim(raw:warehouse_id::varchar),
+    raw:lead_time_days::number(38,0),
+    raw:is_late::boolean
+from bronze_orders_parquet;
+
+select * from silver_orders_parquet;
+
+-- STREAM
+create or replace stream bronze_stream_orders_parquet
+    on table bronze_orders_parquet;
+
+-- TASK
+create or replace task task_orders_merge
+    warehouse = compute_wh
+    schedule = '1 minute'
+    when system$stream_has_data('BRONZEDB.BRONZE_SCH.BRONZE_STREAM_ORDERS_PARQUET')
+as
+merge into silver_orders_parquet as so
+using (
+    select
+        upper(trim(raw:order_id::varchar))                  as order_id,
+        try_to_timestamp_ntz(raw:order_date::varchar)       as order_date,
+        trim(raw:store_id::varchar)                         as store_id,
+        initcap(trim(raw:store_city::varchar))              as store_city,
+        upper(trim(raw:supplier_id::varchar))               as supplier_id,
+        trim(raw:supplier_name::varchar)                    as supplier_name,
+        initcap(trim(raw:supplier_city::varchar))           as supplier_city,
+        upper(trim(raw:product_sku::varchar))               as product_sku,
+        initcap(trim(raw:category::varchar))                as category,
+        raw:quantity_ordered::number(38,0)                  as quantity_ordered,
+        raw:quantity_received::number(38,0)                 as quantity_received,
+        raw:unit_cost::number(12,2)                         as unit_cost,
+        raw:total_cost::number(18,2)                        as total_cost,
+        initcap(trim(raw:order_status::varchar))            as order_status,
+        try_to_date(raw:expected_delivery::varchar)         as expected_delivery,
+        try_to_date(raw:actual_delivery::varchar)           as actual_delivery,
+        trim(raw:warehouse_id::varchar)                     as warehouse_id,
+        raw:lead_time_days::number(38,0)                    as lead_time_days,
+        raw:is_late::boolean                                as is_late,
+        metadata$action                                     as action,
+        metadata$isupdate                                   as isupdate
+    from bronze_stream_orders_parquet
+    qualify row_number() over (
+        partition by order_id, action, isupdate
+        order by order_date desc
+    ) = 1
+) as os
+on so.order_id = os.order_id
+
+when matched
+    and os.action = 'DELETE'
+    and os.isupdate = FALSE
+then delete
+
+when matched
+    and os.action = 'INSERT'
+    and os.isupdate = TRUE
+then update set
+    so.order_date        = os.order_date,
+    so.store_id          = os.store_id,
+    so.store_city        = os.store_city,
+    so.supplier_id       = os.supplier_id,
+    so.supplier_name     = os.supplier_name,
+    so.supplier_city     = os.supplier_city,
+    so.product_sku       = os.product_sku,
+    so.category          = os.category,
+    so.quantity_ordered  = os.quantity_ordered,
+    so.quantity_received = os.quantity_received,
+    so.unit_cost         = os.unit_cost,
+    so.total_cost        = os.total_cost,
+    so.order_status      = os.order_status,
+    so.expected_delivery = os.expected_delivery,
+    so.actual_delivery   = os.actual_delivery,
+    so.warehouse_id      = os.warehouse_id,
+    so.lead_time_days    = os.lead_time_days,
+    so.is_late           = os.is_late
+
+when not matched
+    and os.action = 'INSERT'
+    and os.isupdate = FALSE
+then insert (
+    order_id, order_date, store_id, store_city, supplier_id, supplier_name,
+    supplier_city, product_sku, category, quantity_ordered, quantity_received,
+    unit_cost, total_cost, order_status, expected_delivery, actual_delivery,
+    warehouse_id, lead_time_days, is_late
+)
+values (
+    os.order_id, os.order_date, os.store_id, os.store_city, os.supplier_id, os.supplier_name,
+    os.supplier_city, os.product_sku, os.category, os.quantity_ordered, os.quantity_received,
+    os.unit_cost, os.total_cost, os.order_status, os.expected_delivery, os.actual_delivery,
+    os.warehouse_id, os.lead_time_days, os.is_late
+);
+
+alter task task_orders_merge resume;
+desc task task_orders_merge;
+
+
+
+--------------------- CSV  ----------------------------
+
+select $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19
+from @stg_csv/pos_batch_jan_apr.csv (file_format => 'ff_csv');
+
+-- BRONZE
+create or replace table bronze_csv (
+    transaction_id   varchar(50),
+    store_id         varchar(20),
+    store_name       varchar(100),
+    store_city       varchar(100),
+    store_region     varchar(100),
+    cashier_id       varchar(20),
+    customer_id      varchar(20),
+    transaction_date date,
+    transaction_time time,
+    product_sku      varchar(40),
+    product_name     varchar(200),
+    category         varchar(100),
+    subcategory      varchar(100),
+    quantity         int,
+    unit_price       number(12,2),
+    discount_pct     number(5,2),
+    total_amount     number(12,2),
+    payment_method   varchar(50),
+    loyalty_points   number(10,2)
+);
+
+-- SNOWPIPE
+create or replace pipe csv_snowpipe
+    auto_ingest = true
+as
+copy into bronze_csv
+from @stg_csv/pos_batch_jan_apr.csv
+file_format = (format_name = 'ff_csv');
+
+desc pipe csv_snowpipe;
+
+-- first manual load
+copy into bronze_csv
+from @stg_csv/pos_batch_jan_apr.csv
+file_format = (format_name = 'ff_csv');
+
+select * from bronze_csv;
+
+-- SILVER
+create or replace table silver_csv (
+    transaction_id   varchar(50),
+    store_id         varchar(20),
+    store_name       varchar(100),
+    store_city       varchar(100),
+    store_region     varchar(100),
+    cashier_id       varchar(20),
+    customer_id      varchar(20),
+    transaction_date date,
+    transaction_time time,
+    product_sku      varchar(40),
+    product_name     varchar(200),
+    category         varchar(100),
+    subcategory      varchar(100),
+    quantity         int,
+    unit_price       number(12,2),
+    discount_pct     number(5,2),
+    total_amount     number(12,2),
+    payment_method   varchar(50),
+    loyalty_points   number(10,2)
+);
+
+insert into silver_csv
+select
+    upper(trim(transaction_id)),
+    trim(store_id),
+    initcap(trim(store_name)),
+    initcap(trim(store_city)),
+    upper(trim(store_region)),
+    trim(cashier_id),
+    trim(customer_id),
+    transaction_date,
+    transaction_time,
+    upper(trim(product_sku)),
+    initcap(trim(product_name)),
+    initcap(trim(category)),
+    initcap(trim(subcategory)),
+    abs(quantity),
+    unit_price,
+    discount_pct,
+    total_amount,
+    payment_method,
+    loyalty_points
+from bronze_csv;
+
+select * from silver_csv;
+
+-- STREAM
+create or replace stream bronze_stream_csv
+    on table bronze_csv;
+
+-- TASK
+create or replace task task_csv_merge
+    warehouse = compute_wh
+    schedule = '1 minute'
+    when system$stream_has_data('BRONZEDB.BRONZE_SCH.BRONZE_STREAM_CSV')
+as
+merge into silver_csv as sc
+using (
+    select
+        upper(trim(transaction_id))     as transaction_id,
+        trim(store_id)                  as store_id,
+        initcap(trim(store_name))       as store_name,
+        initcap(trim(store_city))       as store_city,
+        upper(trim(store_region))       as store_region,
+        trim(cashier_id)                as cashier_id,
+        trim(customer_id)               as customer_id,
+        transaction_date,
+        transaction_time,
+        upper(trim(product_sku))        as product_sku,
+        initcap(trim(product_name))     as product_name,
+        initcap(trim(category))         as category,
+        initcap(trim(subcategory))      as subcategory,
+        abs(quantity)                   as quantity,
+        unit_price,
+        discount_pct,
+        total_amount,
+        payment_method,
+        loyalty_points,
+        metadata$action                 as action,
+        metadata$isupdate               as isupdate
+    from bronze_stream_csv
+    qualify row_number() over (
+        partition by transaction_id, product_sku, action, isupdate
+        order by transaction_time desc
+    ) = 1
+) as cs
+on  sc.transaction_id = cs.transaction_id
+and sc.product_sku    = cs.product_sku
+
+when matched
+    and cs.action = 'DELETE'
+    and cs.isupdate = FALSE
+then delete
+
+when matched
+    and cs.action = 'INSERT'
+    and cs.isupdate = TRUE
+then update set
+    sc.store_id         = cs.store_id,
+    sc.store_name       = cs.store_name,
+    sc.store_city       = cs.store_city,
+    sc.store_region     = cs.store_region,
+    sc.cashier_id       = cs.cashier_id,
+    sc.customer_id      = cs.customer_id,
+    sc.transaction_date = cs.transaction_date,
+    sc.transaction_time = cs.transaction_time,
+    sc.product_name     = cs.product_name,
+    sc.category         = cs.category,
+    sc.subcategory      = cs.subcategory,
+    sc.quantity         = cs.quantity,
+    sc.unit_price       = cs.unit_price,
+    sc.discount_pct     = cs.discount_pct,
+    sc.total_amount     = cs.total_amount,
+    sc.payment_method   = cs.payment_method,
+    sc.loyalty_points   = cs.loyalty_points
+
+when not matched
+    and cs.action = 'INSERT'
+    and cs.isupdate = FALSE
+then insert (
+    transaction_id, store_id, store_name, store_city, store_region,
+    cashier_id, customer_id, transaction_date, transaction_time,
+    product_sku, product_name, category, subcategory, quantity,
+    unit_price, discount_pct, total_amount, payment_method, loyalty_points
+)
+values (
+    cs.transaction_id, cs.store_id, cs.store_name, cs.store_city, cs.store_region,
+    cs.cashier_id, cs.customer_id, cs.transaction_date, cs.transaction_time,
+    cs.product_sku, cs.product_name, cs.category, cs.subcategory, cs.quantity,
+    cs.unit_price, cs.discount_pct, cs.total_amount, cs.payment_method, cs.loyalty_points
+);
+
+alter task task_csv_merge resume;
+desc task task_csv_merge;
+
+
+/* =====================================================
+   EXTERNAL TABLE + STREAM (CSV)
+   ===================================================== */
+create or replace external table external_csv (
+    transaction_id   varchar(50)    as (value:c1::varchar),
+    store_id         varchar(20)    as (value:c2::varchar),
+    store_name       varchar(100)   as (value:c3::varchar),
+    store_city       varchar(100)   as (value:c4::varchar),
+    store_region     varchar(100)   as (value:c5::varchar),
+    cashier_id       varchar(20)    as (value:c6::varchar),
+    customer_id      varchar(20)    as (value:c7::varchar),
+    transaction_date date           as (value:c8::date),
+    transaction_time time           as (value:c9::time),
+    product_sku      varchar(40)    as (value:c10::varchar),
+    product_name     varchar(200)   as (value:c11::varchar),
+    category         varchar(100)   as (value:c12::varchar),
+    subcategory      varchar(100)   as (value:c13::varchar),
+    quantity         int            as (value:c14::int),
+    unit_price       number(12,2)   as (value:c15::number(12,2)),
+    discount_pct     number(5,2)    as (value:c16::number(5,2)),
+    total_amount     number(12,2)   as (value:c17::number(12,2)),
+    payment_method   varchar(50)    as (value:c18::varchar),
+    loyalty_points   number(10,2)   as (value:c19::number(10,2))
+)
+location = @stg_csv/
+pattern = '.*pos_batch.*[.]csv'
+auto_refresh = false
+file_format = (format_name = 'ff_csv');
+
+alter external table external_csv refresh;
+
+select * from external_csv;
+
+create or replace stream external_csv_stream
+    on external table external_csv
+    insert_only = true;
+
+
+/* =====================================================
+   CHECKS (expected: inventory 160, orders 45000)
+   ===================================================== */
+select 'bronze_parquet'         as tbl, count(*) as cnt from bronze_parquet
+union all select 'silver_parquet',        count(*) from silver_parquet
+union all select 'bronze_orders_parquet', count(*) from bronze_orders_parquet
+union all select 'silver_orders_parquet', count(*) from silver_orders_parquet
+union all select 'bronze_csv',            count(*) from bronze_csv
+union all select 'silver_csv',            count(*) from silver_csv
+union all select 'bronze_json',           count(*) from bronze_json
+union all select 'silver_json',           count(*) from silver_json;
+
+show streams;
+show tasks;
+show pipes;
